@@ -1,0 +1,121 @@
+name: docker-deploy
+
+# Workflow reutilizavel e independente da linguagem: so usa o Docker.
+# O contrato que cada app tem de cumprir esta no README.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Nome da app na VPS (/opt/apps/<app>). Por omissao, o nome do repositorio em minusculas.
+        type: string
+        default: ""
+      image:
+        description: Imagem sem tag. Por omissao, ghcr.io/jucianosilva153/<app>.
+        type: string
+        default: ""
+      deploy:
+        description: Publicar a imagem e fazer deploy nos pushes para a main.
+        type: boolean
+        default: true
+    secrets:
+      DEPLOY_SSH_KEY:
+        description: Chave privada do usuario deploy da VPS.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: docker build --target test
+        run: docker build --target test .
+
+  image:
+    name: Imagem
+    needs: test
+    if: inputs.deploy && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      app: ${{ steps.names.outputs.app }}
+      image: ${{ steps.names.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Definir nomes
+        id: names
+        env:
+          APP: ${{ inputs.app }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          app="${APP:-${GITHUB_REPOSITORY##*/}}"
+          app="${app,,}"
+          image="${IMAGE:-ghcr.io/jucianosilva153/$app}"
+          if ! [[ $app =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]; then
+            echo "::error::Nome de app invalido: usa so letras minusculas, numeros e hifens."
+            exit 1
+          fi
+          if ! [[ $image =~ ^ghcr\.io/jucianosilva153/[a-z0-9._-]+$ ]]; then
+            echo "::error::Imagem invalida: tem de ser ghcr.io/jucianosilva153/<nome>, sem tag."
+            exit 1
+          fi
+          {
+            echo "app=$app"
+            echo "repo=$image"
+            echo "image=$image:$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+      - name: Construir e publicar no GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ steps.names.outputs.repo }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$REPO:$GITHUB_SHA" -t "$REPO:latest" .
+          docker push "$REPO:$GITHUB_SHA"
+          docker push "$REPO:latest"
+
+  deploy:
+    name: Deploy na VPS
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    concurrency:
+      group: deploy-vps
+      cancel-in-progress: false
+    steps:
+      - name: Trocar a versao
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP: ${{ needs.image.outputs.app }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          # Chave publica da VPS: garante que so falamos com o servidor certo.
+          VPS_HOST_KEY: "[77.216.250.148]:52022 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEtRCP7a0OPgYyetjDzPo7HkPuFB1i0XT1rTYvzwqQnU"
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::Falta o secret DEPLOY_SSH_KEY neste repositorio."
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy)
+          echo "$VPS_HOST_KEY" > ~/.ssh/known_hosts
+          # O token e temporario e vai pelo stdin: a VPS usa-o so para este download.
+          printf '%s\n' "$GITHUB_TOKEN" | ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o ConnectTimeout=20 -o ServerAliveInterval=15 -p 52022 deploy@77.216.250.148 "deploy $APP $IMAGE"
